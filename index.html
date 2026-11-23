@@ -363,6 +363,21 @@ let days = cfg.days ?? 30;
 
 function save() { try { localStorage.setItem(LS, JSON.stringify(cfg)); } catch (_) {} }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// ---- Kunden-Zuordnung: Chip-ID -> Kundenname --------------------------------
+// WICHTIG (Datenschutz): Die Namen stehen NICHT im Code. Das gehostete Dashboard-Repo
+// (startrace-dashboard) ist oeffentlich; Kundennamen inkl. Personennamen gehoeren dort
+// nicht hinein. Sie liegen in der PRIVATEN Supabase-Tabelle public.device_customers und
+// werden erst nach dem Login geladen (loadCustomerNames()). Nur in dashboard_access.sql
+// freigegebene Konten koennen sie lesen (RLS). Einrichtung: tools/supabase/device_customers.sql.
+let CHIP_NAMES = {};
+function chipName(c) { return c ? (CHIP_NAMES[String(c).toUpperCase()] || null) : null; }
+function chipLabel(c) { return chipName(c) || c; }
+// Klickbarer Chip: zeigt den Kundennamen, Chip-ID als Tooltip; data-chip bleibt die Chip-ID (Filter).
+function chipA(c) { const n = chipName(c); return `<a class="chip" data-chip="${esc(c)}"${n ? ` title="Chip-ID ${esc(c)}"` : ''}>${esc(n || c)}</a>`; }
+// Klartext "Name (Chip)" fuer Geraetelisten.
+function chipText(c) { const n = chipName(c); return n ? n + ' (' + c + ')' : String(c); }
+// "Gerät <chip> (ohne FIN)" -> "Gerät <Name> (<chip>)" nur fuer die Anzeige (Schluessel bleibt).
+function vehDisp(label) { const mm = /^Gerät (\S+) \(ohne FIN\)$/.exec(label || ''); if (mm) { const n = chipName(mm[1]); if (n) return 'Gerät ' + n + ' (' + mm[1] + ')'; } return label; }
 function plain(s) { return String(s ?? '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(); }
 // Zeitstempel sind vom Geraet als MEZ/MESZ-Wandzeit gespeichert (mit "Z") - daher wortwoertlich anzeigen.
 function wall(ts) { return String(ts || '').replace('T', ' ').slice(0, 16); }
@@ -399,9 +414,25 @@ function logout() {
   $('app').classList.add('hidden'); $('tabs').classList.add('hidden'); $('login').classList.remove('hidden');
 }
 
+// Kundennamen aus der privaten Tabelle device_customers laden (nur nach Login lesbar).
+// Fehlt die Tabelle oder die Lese-Regel, bleibt es ohne Absturz bei den Chip-IDs.
+async function loadCustomerNames() {
+  try {
+    const r = await fetch(session.url + '/rest/v1/device_customers?select=chip_id,name', {
+      headers: { apikey: session.key, Authorization: 'Bearer ' + session.token }
+    });
+    if (!r.ok) return;
+    const rows = await r.json();
+    const map = {};
+    for (const x of (rows || [])) if (x && x.chip_id && x.name) map[String(x.chip_id).toUpperCase()] = x.name;
+    CHIP_NAMES = map;
+  } catch (_) { /* ohne Namen weiter */ }
+}
+
 // ---------------------------------------------------------------- Laden
 async function load() {
   await refresh();
+  await loadCustomerNames();
   $('status').textContent = 'Lade …';
   const all = [];
   const from = days ? new Date(Date.now() - days * 864e5).toISOString().slice(0, 10) : null;
@@ -720,7 +751,7 @@ function renderFaults() {
 function renderVehicles() {
   const q = $('veh-text').value.toLowerCase();
   const list = [...model.vehicles.values()]
-    .filter(v => !q || (v.key + ' ' + JSON.stringify(v.ident)).toLowerCase().includes(q))
+    .filter(v => !q || (v.key + ' ' + vehDisp(v.key) + ' ' + [...v.devices].map(chipText).join(' ') + ' ' + JSON.stringify(v.ident)).toLowerCase().includes(q))
     .sort((a, b) => (b.last || '').localeCompare(a.last || ''));
   const swOf = (v, ecu) => ((v.ident || {})[ecu] || {})['Software Version'] || '';
   $('veh-table').innerHTML = '<thead><tr><th>Fahrzeug</th><th>Steuergeräte</th><th class="num">Aktive Fehler</th><th class="opt">Software</th><th class="opt">Geräte</th><th>Zuletzt</th></tr></thead><tbody>' +
@@ -728,10 +759,10 @@ function renderVehicles() {
       const ecus = [...new Set([...Object.keys(v.ident || {}), ...v.faults.keys()])];
       const act = [...v.faults.values()].reduce((s, f) => s + f.dtcs.filter(x => x.status === 'Active').length, 0);
       return `<tr class="click" data-open="veh:${esc(v.key)}">
-        <td class="mono lead">${esc(v.key)}</td><td>${esc(ecus.join(', ') || '–')}</td>
+        <td class="mono lead">${esc(vehDisp(v.key))}</td><td>${esc(ecus.join(', ') || '–')}</td>
         <td class="num" data-l="Aktive Fehler">${act ? '<span class="badge error">' + fmt(act) + '</span>' : '0'}</td>
         <td class="opt msg">${esc(ecus.map(e => swOf(v, e) && e + ' ' + swOf(v, e)).filter(Boolean).join(' · ') || '–')}</td>
-        <td class="opt mono">${esc([...v.devices].join(', '))}</td><td class="mono">${esc(wall(v.last))}</td></tr>`;
+        <td class="opt mono">${esc([...v.devices].map(chipText).join(', '))}</td><td class="mono">${esc(wall(v.last))}</td></tr>`;
     }).join('') : '<tr><td colspan="6" class="empty">Noch keine Fahrzeugdaten – ab Software 1.1.22</td></tr>') + '</tbody>';
 }
 
@@ -752,16 +783,16 @@ function renderRoutines() {
   hbars($('clears'), [...cl.entries()], false, 'Keine Löschvorgänge');
   const w = [...m.writes].reverse();
   $('pw-table').innerHTML = '<thead><tr><th>Zeit</th><th>Gerät</th><th>Steuergerät</th><th>Parameter</th><th>Ergebnis</th><th class="opt">Fahrzeug</th></tr></thead><tbody>' +
-    (w.length ? w.slice(0, 300).map(x => `<tr><td class="mono">${esc(wall(x.ts))}</td><td><a class="chip" data-chip="${esc(x.chip)}">${esc(x.chip)}</a></td><td>${esc(x.ecu)}</td>
-      <td class="msg wide">${esc(x.parameter)}</td><td><span class="badge ${x.result === 'ok' ? 'ok' : 'fail'}">${esc(RESULT[x.result] || x.result)}</span></td><td class="mono opt">${esc(x.vehicle)}</td></tr>`).join('')
+    (w.length ? w.slice(0, 300).map(x => `<tr><td class="mono">${esc(wall(x.ts))}</td><td>${chipA(x.chip)}</td><td>${esc(x.ecu)}</td>
+      <td class="msg wide">${esc(x.parameter)}</td><td><span class="badge ${x.result === 'ok' ? 'ok' : 'fail'}">${esc(RESULT[x.result] || x.result)}</span></td><td class="mono opt">${esc(vehDisp(x.vehicle))}</td></tr>`).join('')
       : '<tr><td colspan="6" class="empty">Keine Schreibvorgänge im Zeitraum</td></tr>') + '</tbody>';
 }
 
 function renderDevices() {
   const devs = [...model.devices.values()].sort((a, b) => (b.last || '').localeCompare(a.last || ''));
-  $('devices').innerHTML = '<thead><tr><th>Chip-ID</th><th>Software</th><th>Lizenz</th><th>Zuletzt</th><th class="num">Starts</th><th class="num">Fehler</th><th class="num opt">Fahrzeuge</th><th class="opt">Bedienung</th><th class="opt">Letzter Fehler</th></tr></thead><tbody>' +
+  $('devices').innerHTML = '<thead><tr><th>Kunde</th><th>Software</th><th>Lizenz</th><th>Zuletzt</th><th class="num">Starts</th><th class="num">Fehler</th><th class="num opt">Fahrzeuge</th><th class="opt">Bedienung</th><th class="opt">Letzter Fehler</th></tr></thead><tbody>' +
     (devs.length ? devs.map(d => `<tr class="click" data-chip="${esc(d.chip)}">
-      <td class="lead"><a class="chip" data-chip="${esc(d.chip)}">${esc(d.chip)}</a></td><td class="mono">${esc(d.sw || '–')}</td><td>${esc(d.license || '–')}</td>
+      <td class="lead">${chipA(d.chip)}${chipName(d.chip) ? `<div style="font-family:var(--mono);font-size:11px;opacity:.6;margin-top:2px">${esc(d.chip)}</div>` : ''}</td><td class="mono">${esc(d.sw || '–')}</td><td>${esc(d.license || '–')}</td>
       <td class="mono">${esc(wall(d.last))}</td><td class="num" data-l="Starts">${fmt(d.starts)}</td>
       <td class="num" data-l="Fehler">${d.errors ? '<span class="badge error">' + fmt(d.errors) + '</span>' : '0'}</td>
       <td class="num opt">${fmt(d.vehicles.size)}</td>
@@ -777,7 +808,10 @@ function renderLog() {
   const sigs = [...sig.values()].sort((a, b) => b.n - a.n).slice(0, 100);
   $('messages').innerHTML = '<thead><tr><th class="num">Anzahl</th><th class="num">Geräte</th><th>Bereich</th><th>Meldung (Beispiel)</th><th class="opt">Zuletzt</th></tr></thead><tbody>' +
     (sigs.length ? sigs.map(e => `<tr><td class="num" data-l="Anzahl">${fmt(e.n)}</td><td class="num" data-l="Geräte">${e.chips.size}</td><td class="lead">${esc(e.type)}</td><td class="msg wide">${esc(e.last.text.slice(0, 300))}</td><td class="mono opt">${esc(wall(e.last.timestamp))}</td></tr>`).join('') : '<tr><td colspan="5" class="empty">Keine Fehler im Zeitraum</td></tr>') + '</tbody>';
-  fill($('flt-chip'), 'Alle Geräte', [...model.devices.keys()].sort());
+  { const prev = $('flt-chip').value;
+    const opts = [...model.devices.keys()].map(c => ({ c, l: chipName(c) ? chipName(c) + ' · ' + c : c })).sort((a, b) => a.l.localeCompare(b.l, 'de'));
+    $('flt-chip').innerHTML = '<option value="">Alle Geräte</option>' + opts.map(o => `<option value="${esc(o.c)}">${esc(o.l)}</option>`).join('');
+    if (opts.some(o => o.c === prev)) $('flt-chip').value = prev; }
   fill($('flt-type'), 'Alle Typen', [...new Set(rows.map(r => r.logtype))].sort());
   renderEvents();
 }
@@ -794,7 +828,7 @@ function renderEvents() {
   const list = filtered();
   const shown = list.slice(0, 500);
   $('events').innerHTML = '<thead><tr><th>Zeit (MEZ)</th><th>Gerät</th><th class="opt">Level</th><th>Typ</th><th>Inhalt</th></tr></thead><tbody>' +
-    (shown.length ? shown.map(r => `<tr${r.ev ? ` class="click" data-open="ev:${r.i}"` : ''}><td class="mono">${esc(wall(r.timestamp))}</td><td><a class="chip" data-chip="${esc(r.chip_id)}">${esc(r.chip_id)}</a></td><td class="opt"><span class="badge ${esc(r.level)}">${esc(r.level)}</span></td><td class="lead">${esc(area(r.logtype))}</td><td class="msg wide">${esc(r.text.slice(0, 400))}</td></tr>`).join('') : '<tr><td colspan="5" class="empty">Keine Einträge</td></tr>') + '</tbody>';
+    (shown.length ? shown.map(r => `<tr${r.ev ? ` class="click" data-open="ev:${r.i}"` : ''}><td class="mono">${esc(wall(r.timestamp))}</td><td>${chipA(r.chip_id)}</td><td class="opt"><span class="badge ${esc(r.level)}">${esc(r.level)}</span></td><td class="lead">${esc(area(r.logtype))}</td><td class="msg wide">${esc(r.text.slice(0, 400))}</td></tr>`).join('') : '<tr><td colspan="5" class="empty">Keine Einträge</td></tr>') + '</tbody>';
   $('events-note').textContent = list.length > 500 ? `Zeige 500 von ${fmt(list.length)} – Filter eingrenzen oder CSV exportieren.` : `${fmt(list.length)} Einträge`;
 }
 
@@ -826,16 +860,16 @@ function openDtc(key) {
     ${interesting.length > 0 && cases.length > 1 ? `<div class="card"><h2>Unterschiede zwischen den Fällen</h2><p class="sub">Umgebungswerte, die sich zwischen den Fahrzeugen unterscheiden</p>
       ${interesting.map(([k, d]) => `<div style="margin:6px 0"><b style="font-size:13px">${esc(k.replace(/_/g, ' '))}</b><div class="status">${[...d.entries()].sort((a, b) => b[1] - a[1]).map(([v, n]) => esc(v) + ' (' + n + '×)').join(' · ')}</div></div>`).join('')}</div>` : ''}
     <div class="card"><h2>Fälle</h2><p class="sub">Letzter gemeldeter Stand je Fahrzeug – aufklappen für alle Umgebungsdaten</p>
-      ${cases.map((c, i) => `<details class="occ"${i === 0 ? ' open' : ''}><summary><span class="mono">${esc(c.vehicle)}</span>
+      ${cases.map((c, i) => `<details class="occ"${i === 0 ? ' open' : ''}><summary><span class="mono">${esc(vehDisp(c.vehicle))}</span>
         <span class="badge ${c.status === 'Active' ? 'error' : 'info'}">${esc(c.status === 'Active' ? 'aktiv' : c.status === 'Passive' ? 'passiv' : (c.status || '?'))}</span>
-        <span class="status">Gerät ${esc(c.chip)} · ${esc(wall(c.ts))}${c.statusByte ? ' · Status 0x' + esc(c.statusByte) : ''}</span></summary>${kv(c.env)}</details>`).join('')}</div>`);
+        <span class="status">Gerät ${esc(chipLabel(c.chip))} · ${esc(wall(c.ts))}${c.statusByte ? ' · Status 0x' + esc(c.statusByte) : ''}</span></summary>${kv(c.env)}</details>`).join('')}</div>`);
 }
 function openVehicle(key) {
   const v = model.vehicles.get(key);
   if (!v) return;
   const ecus = [...new Set([...Object.keys(v.ident || {}), ...v.faults.keys()])].sort((a, b) => (ECU_ORDER.indexOf(a) + 99) % 99 - (ECU_ORDER.indexOf(b) + 99) % 99);
-  openDetail(v.key, `
-    <div class="card"><p class="sub" style="margin:0">${v.wmi ? 'Hersteller-Kennung ' + esc(v.wmi) + ' · ' : ''}Geräte ${esc([...v.devices].join(', '))} · zuerst ${esc(wall(v.first))} · zuletzt ${esc(wall(v.last))}</p></div>
+  openDetail(vehDisp(v.key), `
+    <div class="card"><p class="sub" style="margin:0">${v.wmi ? 'Hersteller-Kennung ' + esc(v.wmi) + ' · ' : ''}Geräte ${esc([...v.devices].map(chipText).join(', '))} · zuerst ${esc(wall(v.first))} · zuletzt ${esc(wall(v.last))}</p></div>
     ${ecus.map(e => {
       const f = v.faults.get(e);
       return `<div class="card"><h2>${esc(e)}</h2>
@@ -847,7 +881,7 @@ function openVehicle(key) {
 function openEvent(i) {
   const r = rows[i];
   if (!r) return;
-  openDetail(r.logtype + ' · ' + r.chip_id, `<div class="card"><p class="sub">${esc(wall(r.timestamp))} · Software ${esc(r.sw || '–')} · Sitzung ${esc(r.session || '–')}${r.ev && r.ev.lang ? ' · Sprache ' + esc(r.ev.lang) : ''}</p>
+  openDetail(r.logtype + ' · ' + chipLabel(r.chip_id), `<div class="card"><p class="sub">${esc(wall(r.timestamp))} · Software ${esc(r.sw || '–')} · Sitzung ${esc(r.session || '–')}${r.ev && r.ev.lang ? ' · Sprache ' + esc(r.ev.lang) : ''}</p>
     <p>${esc(r.text)}</p><pre class="json">${esc(JSON.stringify(r.ev, null, 2))}</pre></div>`);
 }
 
@@ -898,7 +932,7 @@ function hbars(el, list, isErr, emptyText) {
 function csv() {
   const list = filtered();
   const q = (s) => '"' + String(s ?? '').replace(/"/g, '""') + '"';
-  const text = '﻿Zeit;Geraet;Level;Typ;Inhalt;Rohdaten\n' + list.map(r => [wall(r.timestamp), r.chip_id, r.level, r.logtype, r.text, r.ev ? r.raw : ''].map(q).join(';')).join('\n');
+  const text = '﻿Zeit;Kunde;Geraet;Level;Typ;Inhalt;Rohdaten\n' + list.map(r => [wall(r.timestamp), chipName(r.chip_id) || '', r.chip_id, r.level, r.logtype, r.text, r.ev ? r.raw : ''].map(q).join(';')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
   a.download = 'startrace-logs-' + new Date().toISOString().slice(0, 10) + '.csv';
