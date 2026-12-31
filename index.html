@@ -197,6 +197,7 @@ pre.json { background: var(--surface-2); border-radius: 8px; padding: 10px; font
     <button role="tab" data-tab="vehicles">Fahrzeuge</button>
     <button role="tab" data-tab="routines">Routinen &amp; Parameter</button>
     <button role="tab" data-tab="devices">Geräte</button>
+    <button role="tab" data-tab="databases">Datenbanken</button>
     <button role="tab" data-tab="log">Protokoll</button>
   </nav>
 </header>
@@ -318,6 +319,24 @@ pre.json { background: var(--surface-2); border-radius: 8px; padding: 10px; font
     </div>
   </section>
 
+  <!-- ======================= Datenbanken ======================= -->
+  <section data-view="databases" class="hidden">
+    <div class="card" style="margin-bottom:16px">
+      <h2>Datenbanken auf den Geräten</h2>
+      <p class="sub">Installierter und vorgesehener Stand je Gerät – unabhängig vom gewählten Zeitraum</p>
+      <div class="filters">
+        <label class="status"><input type="checkbox" id="db-only-old"> Nur nicht aktuelle</label>
+      </div>
+      <div class="scroll"><table id="db-devices" class="cards"></table></div>
+    </div>
+    <div class="card">
+      <h2>Veröffentlichte Stände</h2>
+      <p class="sub">Klick zeigt Inhalt und Änderungen gegenüber dem vorherigen Stand derselben Geräte</p>
+      <div class="filters"><input type="search" id="db-find" placeholder="Steuergeräteversion suchen, z. B. 0x0BEE"></div>
+      <div class="scroll"><table id="db-releases" class="cards"></table></div>
+    </div>
+  </section>
+
   <!-- ======================= Protokoll ======================= -->
   <section data-view="log" class="hidden">
     <div class="card" style="margin-bottom:16px">
@@ -433,6 +452,7 @@ async function loadCustomerNames() {
 async function load() {
   await refresh();
   await loadCustomerNames();
+  await loadDatabases();
   $('status').textContent = 'Lade …';
   const all = [];
   const from = days ? new Date(Date.now() - days * 864e5).toISOString().slice(0, 10) : null;
@@ -680,6 +700,7 @@ function render() {
   renderVehicles();
   renderRoutines();
   renderDevices();
+  renderDatabases();
   renderLog();
 }
 
@@ -885,6 +906,147 @@ function openEvent(i) {
     <p>${esc(r.text)}</p><pre class="json">${esc(JSON.stringify(r.ev, null, 2))}</pre></div>`);
 }
 
+// ---------------------------------------------------------------- Datenbanken
+// docs/dashboard-datenbanken-spec.md. Geraetestand: "Session Start".data.diagdb (gemeldet), sonst der
+// Eintrag des letzten Datenbank-Updates. Vorgesehen: neuester veroeffentlichter stable-Stand.
+let db = { releases: [], logs: [], error: null };
+const chipNorm = (c) => String(c || '').trim().toUpperCase().replace(/^0+(?=.)/, '');
+function versionCompare(a, b) {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return Math.sign(d); }
+  return 0;
+}
+async function fetchAll(path) {
+  const all = [];
+  for (let off = 0; ; off += 1000) {
+    const r = await fetch(session.url + '/rest/v1/' + path, { headers: {
+      apikey: session.key, Authorization: 'Bearer ' + session.token, Range: off + '-' + (off + 999), 'Range-Unit': 'items' } });
+    if (!r.ok) throw new Error('Abfrage fehlgeschlagen (' + r.status + ')');
+    const chunk = await r.json();
+    all.push(...chunk);
+    if (chunk.length < 1000 || all.length >= 20000) return all;
+  }
+}
+async function loadDatabases() {
+  try {
+    const [releases, logs] = await Promise.all([
+      fetchAll('diagdb_releases?select=*&published=eq.true&order=created_at.desc'),
+      fetchAll(TABLE + '?select=timestamp,level,chip_id,logtype,message&logtype=in.(%22Session%20Start%22,%22Online%20Update%22)&order=timestamp.desc'),
+    ]);
+    db = { releases: releases.sort((a, b) => versionCompare(b.version, a.version)), logs: logs.map(parseRow), error: null };
+  } catch (e) {
+    db = { releases: [], logs: [], error: e.message };
+  }
+}
+const targetsOf = (r) => (r.target_chip_ids || []).map(chipNorm);
+const targetsChip = (r, chip) => !targetsOf(r).length || targetsOf(r).includes(chipNorm(chip));
+const releaseFor = (chip) => db.releases.find(r => r.channel === 'stable' && targetsChip(r, chip)) || null;
+
+function deviceDatabases() {
+  const devs = new Map();
+  const dev = (chip) => {
+    const key = chipNorm(chip);
+    let d = devs.get(key);
+    if (!d) devs.set(key, d = { chip: key, sw: null, installed: null, manual: [], source: null, ts: null });
+    return d;
+  };
+  for (const r of db.releases) for (const c of targetsOf(r)) dev(c);
+  if (model) for (const d of model.devices.values()) if (d.chip !== '–') { const x = dev(d.chip); if (d.sw) x.sw = d.sw; }
+  for (const r of [...db.logs].sort((a, b) => a.timestamp.localeCompare(b.timestamp))) {
+    const d = dev(r.chip_id);
+    if (r.sw) d.sw = r.sw;
+    if (r.logtype === 'Session Start' && r.data && r.data.diagdb) {
+      Object.assign(d, { installed: r.data.diagdb.version || null, manual: r.data.diagdb.manual || [], source: 'gemeldet', ts: r.timestamp });
+    } else if (r.logtype === 'Online Update') {
+      const m = /Diagnostic database update \S+ -> ([\d.]+) successful/.exec(r.raw || '');
+      if (m) Object.assign(d, { installed: m[1], manual: [], source: 'aus Update-Eintrag', ts: r.timestamp });
+      const sw = /Online update [\d.]+ -> ([\d.]+) successful/.exec(r.raw || '');
+      if (sw) d.sw = sw[1];
+    }
+  }
+  return [...devs.values()].map(d => {
+    const target = releaseFor(d.chip);
+    let status = 'unknown';
+    if (d.manual.length) status = 'manual';
+    else if (d.installed && target) {
+      if (versionCompare(d.installed, target.version) >= 0) status = 'current';
+      else status = d.sw && target.min_software_version && versionCompare(d.sw, target.min_software_version) < 0 ? 'software' : 'outdated';
+    }
+    return Object.assign(d, { target, status });
+  });
+}
+const DB_STATUS = { current: ['aktuell', 'ok'], outdated: ['veraltet', 'warning'], software: ['Software zu alt', 'fail'],
+                    manual: ['von Hand geändert', 'info'], unknown: ['unbekannt', 'info'] };
+
+function renderDatabases() {
+  if (db.error) {
+    $('db-devices').innerHTML = `<tbody><tr><td class="empty">Datenbankstände nicht lesbar: ${esc(db.error)}</td></tr></tbody>`;
+    $('db-releases').innerHTML = '';
+    return;
+  }
+  const all = deviceDatabases();
+  const order = ['software', 'outdated', 'manual', 'unknown', 'current'];
+  const list = all.filter(d => !$('db-only-old').checked || d.status !== 'current')
+    .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || chipText(a.chip).localeCompare(chipText(b.chip), 'de'));
+  $('db-devices').innerHTML = '<thead><tr><th>Kunde</th><th>Software</th><th>Installiert</th><th>Vorgesehen</th><th>Status</th><th>Quelle und Datum</th></tr></thead><tbody>' +
+    (list.length ? list.map(d => `<tr class="click" data-chip="${esc(d.chip)}">
+      <td class="lead">${chipA(d.chip)}${chipName(d.chip) ? `<div style="font-family:var(--mono);font-size:11px;opacity:.6;margin-top:2px">${esc(d.chip)}</div>` : ''}</td>
+      <td class="mono" data-l="Software">${esc(d.sw || '–')}</td><td class="mono" data-l="Installiert">${esc(d.installed || 'unbekannt')}</td>
+      <td class="mono" data-l="Vorgesehen">${esc(d.target ? d.target.version : '–')}</td>
+      <td><span class="badge ${DB_STATUS[d.status][1]}">${DB_STATUS[d.status][0]}</span></td>
+      <td class="msg">${d.source ? esc(d.source) + ' · <span class="mono">' + esc(wall(d.ts)) + '</span>' : '–'}</td></tr>`).join('')
+      : '<tr><td colspan="6" class="empty">Keine Geräte</td></tr>') + '</tbody>';
+
+  const q = $('db-find').value.trim().toLowerCase();
+  const rel = db.releases.map((r, i) => ({ r, i, hits: q ? (r.files || []).filter(f => f.name.toLowerCase().includes(q)) : [] }))
+    .filter(x => !q || x.hits.length);
+  $('db-releases').innerHTML = '<thead><tr><th>Stand</th><th>Datum</th><th class="opt">Kanal</th><th>Zielgeräte</th><th class="num">Dateien</th><th class="num">Geräte damit</th><th>' + (q ? 'Treffer' : 'Notiz') + '</th></tr></thead><tbody>' +
+    (rel.length ? rel.map(({ r, i, hits }) => `<tr class="click" data-open="db:${i}">
+      <td class="mono lead">${esc(r.version)}</td><td class="mono" style="white-space:nowrap">${esc(day(r.created_at))}</td><td class="opt">${esc(r.channel)}</td>
+      <td class="msg">${esc(targetsOf(r).map(chipText).join(', ') || 'alle Geräte')}</td>
+      <td class="num" data-l="Dateien">${fmt((r.files || []).length)}</td>
+      <td class="num" data-l="Geräte damit">${fmt(all.filter(d => d.installed === r.version).length)}</td>
+      <td class="msg wide">${esc(q ? hits.slice(0, 4).map(f => f.name.replace('.json.gz', '')).join(', ') + (hits.length > 4 ? ' …' : '') : (r.release_notes || '–'))}</td></tr>`).join('')
+      : '<tr><td colspan="7" class="empty">Kein Stand gefunden</td></tr>') + '</tbody>';
+}
+
+function openRelease(i) {
+  const r = db.releases[+i];
+  if (!r) return;
+  const overlaps = (o) => !targetsOf(r).length ? !targetsOf(o).length : targetsOf(r).some(c => targetsChip(o, c));
+  const prev = db.releases.slice(+i + 1).find(o => o.channel === r.channel && overlaps(o)) || null;
+  const files = r.files || [];
+  const before = new Map(((prev && prev.files) || []).map(f => [f.name, f.gz_sha256]));
+  const names = new Set(files.map(f => f.name));
+  const added = prev ? files.filter(f => !before.has(f.name)).map(f => f.name) : [];
+  const changed = files.filter(f => before.has(f.name) && before.get(f.name) !== f.gz_sha256).map(f => f.name);
+  const removed = [...before.keys()].filter(n => !names.has(n));
+  const info = (r.summary && r.summary.files) || null;
+  const groups = new Map();
+  for (const f of files) { const k = f.ecu || 'Zusatzdateien'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(f); }
+  const rank = (k) => ECU_ORDER.includes(k) ? ECU_ORDER.indexOf(k) : 99;
+  const short = (n) => n.replace(/\.json\.gz$|\.gz$/, '');
+  const list = (title, l) => l.length ? `<details class="occ"><summary>${title}: ${fmt(l.length)}</summary><p class="msg mono">${l.map(n => esc(short(n))).join(', ')}</p></details>` : '';
+  const flags = { ReadModifyWrite: 'Lesen-Ändern-Schreiben', PerDataTypeSubDid: 'Einzel-Byte-Schreiben' };
+  const row = (f) => {
+    const s = info && info[f.name];
+    const extra = s ? [s.history && 'Verlaufsdaten', s.accumulators && 'Akkumulatoren',
+      ...Object.entries(s.write || {}).map(([k, n]) => (flags[k] || k) + ' ' + n), ...(s.corrections || []).map(c => 'Korrektur: ' + c)].filter(Boolean).join(' · ') : '';
+    const mark = added.includes(f.name) ? ' <span class="badge ok">neu</span>' : changed.includes(f.name) ? ' <span class="badge warning">geändert</span>' : '';
+    return `<tr><td class="mono">${esc(short(f.name))}${mark}${extra ? `<div class="status">${esc(extra)}</div>` : ''}</td>
+      ${info ? ['identifications', 'measurements', 'parameters', 'routines', 'dtcs'].map(k => `<td class="num">${s ? fmt(s[k]) : '–'}</td>`).join('') : `<td class="num">${fmt(Math.round(f.gz_size / 1024))}</td>`}</tr>`;
+  };
+  const head = info ? '<th>Datei</th><th class="num">Ident.</th><th class="num">Mess&shy;werte</th><th class="num">Para&shy;meter</th><th class="num">Routi&shy;nen</th><th class="num">Fehler&shy;codes</th>' : '<th>Datei</th><th class="num">kB</th>';
+  openDetail('Datenbankstand ' + r.version, `
+    <div class="card"><p class="sub">${esc(wall(r.created_at))} · ${esc(r.channel)} · ${fmt(files.length)} Dateien · ab Software ${esc(r.min_software_version || '–')}</p>
+      <p>Zielgeräte: ${esc(targetsOf(r).map(chipText).join(', ') || 'alle Geräte')}</p>${r.release_notes ? `<p class="msg">${esc(r.release_notes)}</p>` : ''}</div>
+    <div class="card"><h2>Änderungen</h2>
+      ${prev ? `<p class="sub">gegenüber ${esc(prev.version)}</p>${list('Neu', added) + list('Geändert', changed) + list('Entfallen', removed) || '<p>Keine Änderungen.</p>'}` : '<p class="sub">Erster Stand für diese Geräte.</p>'}</div>
+    <div class="card"><h2>Inhalt</h2>${info ? '' : '<p class="sub">Für diesen Stand gibt es noch keine Inhaltsangaben, nur die Dateiliste.</p>'}
+      ${[...groups].sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0])).map(([k, l]) => `<details class="occ"><summary><b>${esc(k)}</b><span class="status">${plural(l.length, 'Datei', 'Dateien')}</span></summary>
+        <div style="overflow-x:auto"><table><thead><tr>${head}</tr></thead><tbody>${l.map(row).join('')}</tbody></table></div></details>`).join('')}</div>`);
+}
+
 // ---------------------------------------------------------------- Diagramme
 const tip = $('tip');
 function showTip(e, html) {
@@ -960,6 +1122,8 @@ $('flt-text').addEventListener('input', renderEvents);
 ['fc-ecu', 'fc-status'].forEach(id => $(id).addEventListener('change', renderFaults));
 $('fc-text').addEventListener('input', renderFaults);
 $('veh-text').addEventListener('input', renderVehicles);
+$('db-find').addEventListener('input', renderDatabases);
+$('db-only-old').addEventListener('change', renderDatabases);
 $('detail-close').addEventListener('click', closeDetail);
 $('detail').addEventListener('click', e => { if (e.target === $('detail')) closeDetail(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('detail').classList.contains('hidden')) closeDetail(); });
@@ -978,6 +1142,7 @@ document.addEventListener('click', e => {
   if (kind === 'dtc') openDtc(key);
   else if (kind === 'veh') openVehicle(key);
   else if (kind === 'ev') openEvent(+key);
+  else if (kind === 'db') openRelease(+key);
 });
 $('do-login').addEventListener('click', async () => {
   $('login-err').textContent = '';
